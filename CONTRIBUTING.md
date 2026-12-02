@@ -386,6 +386,12 @@ C3 / C6 / C8 与 P1 ~ P11 断言的是「产物内容可追溯」。当一次改
 **判据是「改了哪些路径」而不是「谁开的 PR」**：路径是变更本身的事实，而分支名与作者字段都可以近似伪造。
 `dependabot/` 前缀的分支只豁免 C1（分支名由机器人决定，人改不了），不豁免编译证据。
 
+标签是**运行时实时读取**的（`gh pr view --json labels`），不是事件载荷里的快照。原因很实际：
+`gh pr create --label` 是「先建 PR、再打标签」，opened 事件的载荷里没有标签；而批准后重跑会原样重放
+旧的载荷（[actions/runner#3149](https://github.com/actions/runner/issues/3149)），之后补的标签永远进不来。
+两者叠加会让「标签明明贴好了」的 PR 一直判红。只有实时读取不可用时（本地跑、无 token、网络异常）
+才退回载荷，日志里会写明这次用的是哪个来源。
+
 放行留痕：带 `skip-compile` 的 PR 会在日志与 step summary 里打印「PR 带标签 skip-compile，由维护者显式放行编译证据」，
 事后可查是谁在哪个 PR 上放了行。反过来，改了 `scripts/build/`、`scripts/inputs/`、`files/`、
 `immortalwrt/` 等产物路径的 PR 不在豁免范围内——这些改动必须附带构建摘要。

@@ -29,15 +29,24 @@ jobs:
     name: merger
     runs-on: ubuntu-24.04
     # 处理两类机器人 PR：
-    #   · dependabot[bot]       —— GitHub 原生依赖升级，标题形如 Bump X from A to B；
-    #   · app/github-actions    —— 本仓库 dependency-auditor 自建的升级，标题形如
-    #                              升级 X 到 V（中文），且自带 skip-compile 标签。
+    #   · dependabot[bot]     —— GitHub 原生依赖升级，标题形如 Bump X from A to B；
+    #   · github-actions[bot] —— 本仓库 dependency-auditor 用 GITHUB_TOKEN 自建的升级，
+    #                            标题形如 升级 X 到 V（中文），且自带 skip-compile 标签。
     # 后者是刻意纳入的：它由本仓库脚本主动探测上游版本后创建，写入前已核对版本清单与
     # 校验值，可靠性不低于 Dependabot；而它此前只能人工合并，让依赖升级长期停在待办里。
     # 人类 PR 一律不进本 job。
+    #
+    # login 取的是 gh pr create 时的身份，不是 app slug：用 GITHUB_TOKEN 创建的 PR，
+    # user.login 是 github-actions[bot]；app/github-actions 是 app 的 slug，永远匹配不上，
+    # 写成它就等于把审计 PR 排除在自动合并之外（PR #29 就这样漏掉了）。
+    # 光看作者还不够：github-actions[bot] 会开各种 PR，因此再要求头分支落在审计分支前缀内，
+    # 两条同时成立才进入本 job。
     if: >-
       github.event.pull_request.user.login == 'dependabot[bot]' ||
-      github.event.pull_request.user.login == 'app/github-actions'
+      (github.event.pull_request.user.login == 'github-actions[bot]' &&
+      (startsWith(github.event.pull_request.head.ref, 'chore/upx-bump-') ||
+      startsWith(github.event.pull_request.head.ref, 'chore/dae-bump-') ||
+      startsWith(github.event.pull_request.head.ref, 'chore/fan2go-bump-')))
     steps:
       - name: Decide whether this update is minor or patch
         id: decide
