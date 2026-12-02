@@ -10,6 +10,8 @@
 #   最需要校验的 PR 会绕过门禁。门禁必须对全部 PR 无条件生效。
 #
 # 权限只给读取：本门禁只做判定并写 step summary，不评论、不推送、不打标签。
+# pull-requests: read 是刚需而不是顺手：脚本要用 gh 实时读 PR 标签（见下面的 GH_TOKEN），
+# 降成 none 会让标签豁免退回事件载荷，重跑时又会出现「标签贴着、门禁不认」。
 name: PR Guard
 
 on:
@@ -63,6 +65,12 @@ jobs:
           PR_DRAFT: ${{ github.event.pull_request.draft }}
           PR_AUTHOR_ASSOC: ${{ github.event.pull_request.author_association }}
           # 标签用来「显式放行编译证据」（skip-compile）：标签名会进日志与 step summary，可事后审计。
+          # 这里是【事件载荷快照】，只在实时读取失败时兜底：gh pr create --label 是先建 PR 再打标签，
+          # opened 事件的载荷里没有标签；批准后重跑又会原样重放旧载荷（actions/runner#3149）。
+          # 真正生效的是脚本里的 fetch_live_labels（gh pr view --json labels）。
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
           PR_BODY: ${{ github.event.pull_request.body }}
+          # gh 读 PR 标签用的 token。必须显式传入：workflow 未声明 GH_TOKEN 时 gh 会直接报错，
+          # 脚本就只能退回上面那份可能已经过期的载荷快照。
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bash scripts/ci/pr-guard.sh

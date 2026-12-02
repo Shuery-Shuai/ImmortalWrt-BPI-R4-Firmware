@@ -40,7 +40,9 @@
 #   BRANCH_PATTERN         C1 的允许前缀正则，默认 ^(feat|fix|chore|docs|refactor|perf|test|build|ci|revert)/
 #   BRANCH_ALLOWLIST       C1 额外放行的分支名（空格分隔），优先级高于受保护名与正则
 #   ALLOW_FORK_PR=1        C2 允许来自 fork 的 PR（默认要求同仓库）
-#   PR_LABELS              逗号分隔的 PR 标签名（由 workflow 注入）；含 skip-compile 时豁免编译证据
+#   PR_LABELS              逗号分隔的 PR 标签名（workflow 用事件载荷注入的兜底副本）；
+#                          含 skip-compile 时豁免编译证据。注意：豁免判定优先读实时标签，
+#                          见下面「标签来源」一节，本变量只在实时读取不可用时兜底。
 #   MAX_COMMIT_SUBJECT_LEN=72  C7 标题正文长度上限（按字符计，口径见 C7 常量处的注释）
 #   COMMIT_TYPE_PATTERN    C7 允许的 type 清单正则（默认与 BRANCH_PATTERN 同一套词表）
 #   COMMIT_SCOPE_PATTERN   C7 允许的 scope 正则，默认 ^[a-z0-9._-]+$
@@ -123,6 +125,10 @@ readonly -a PRODUCT_AGNOSTIC_FILES=(
 #   CONTRIBUTING.md 的「编译证据豁免」小节（贡献者读到的名字）
 #   仓库里的标签本体（由 dependency-auditor 的 Ensure 步骤幂等创建）
 readonly SKIP_COMPILE_LABEL="skip-compile"
+
+# 读实时标签用的仓库坐标与超时。超时取短值：标签只是豁免判据之一，读不到就退回事件载荷，
+# 不值得为它拉长门禁的挂起时间（gh 默认会重试网络错误，最长能挂几分钟）。
+readonly LABELS_API_TIMEOUT_SECONDS=10
 
 PASS_COUNT=0
 FAIL_COUNT=0
@@ -210,6 +216,33 @@ resolve_base_ref() {
         fi
     done
     return 1
+}
+
+# 实时读取 PR 的标签（逗号分隔，反映 GitHub 上的当前状态）。
+#
+# 为什么不能只信事件载荷：workflow 里的 PR_LABELS 取自 github.event.pull_request.labels，
+# 那是事件产生那一刻的快照。而快照与标签常常对不上：
+#   · gh pr create --label 是「先建 PR、再打标签」，opened 事件的载荷里本来就没有标签；
+#   · 批准后重跑（re-run）原样重放旧的载荷，之后补的标签永远进不来。
+# 实测 PR #29 就是这两条叠加：标签在 PR 上、豁免却没生效，门禁报「PR 描述缺少托管块」。
+# 所以这里改成运行时向 API 问一次当前标签，事件载荷只在读不到时兜底。
+#
+# 失败（未提供坐标 / 无 gh / 无 token / 网络或权限异常 / 超时）一律返回非零让调用方兜底：
+# 查标签失败不该让门禁判红，那会把所有 PR 一起变红。
+fetch_live_labels() {
+    [[ -n "${PR_NUMBER:-}" && -n "${PR_REPO_FULL_NAME:-}" ]] || return 1
+    command -v gh >/dev/null 2>&1 || return 1
+    local -a label_cmd=(gh pr view "$PR_NUMBER" --repo "$PR_REPO_FULL_NAME" --json labels --jq '.labels[].name')
+    if command -v timeout >/dev/null 2>&1; then
+        label_cmd=(timeout "$LABELS_API_TIMEOUT_SECONDS" "${label_cmd[@]}")
+    fi
+    local out line joined=""
+    out="$("${label_cmd[@]}" 2>/dev/null)" || return 1
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        joined="${joined:+${joined},}${line}"
+    done <<<"$out"
+    printf '%s' "$joined"
 }
 
 # 阈值只接受非负整数：环境变量写错时退回默认值，而不是让比较运算报错中断。
@@ -371,6 +404,9 @@ fi
 #   1) 产物无关：全部变更落在 PRODUCT_AGNOSTIC_* 内（自动，零人工）
 #   2) 显式放行：PR 带 SKIP_COMPILE_LABEL 标签（人工，日志与 step summary 留痕）
 # 豁免只解除「编译证据」，不解除「是否该合入」：C1/C2/C4 阈值/C5/C7 在任何豁免下都照常判定。
+#
+# 标签来源：优先实时读取（fetch_live_labels），事件载荷 PR_LABELS 只做兜底。
+# 重跑会原样重放旧载荷（actions/runner#3149），只认载荷会把「标签明明贴好了」的 PR 判红。
 #######################################
 EXEMPT_REASON=""
 if [[ "$DIFF_OK" == true && ${#CHANGED_ALL[@]} -gt 0 ]]; then
@@ -396,13 +432,24 @@ if [[ "$DIFF_OK" == true && ${#CHANGED_ALL[@]} -gt 0 ]]; then
         EXEMPT_REASON="全部 ${#CHANGED_ALL[@]} 个变更文件都落在产物无关路径（workflow / 门禁脚本 / 文档），没有对象可做编译溯源"
     fi
 fi
-if [[ -z "$EXEMPT_REASON" && -n "${PR_LABELS:-}" ]]; then
-    IFS=',' read -r -a pr_label_list <<<"${PR_LABELS}"
-    for pr_label in "${pr_label_list[@]}"; do
-        if [[ "$pr_label" == "$SKIP_COMPILE_LABEL" ]]; then
-            EXEMPT_REASON="PR 带标签 $SKIP_COMPILE_LABEL，由维护者显式放行编译证据"
-        fi
-    done
+if [[ -z "$EXEMPT_REASON" ]]; then
+    effective_labels=""
+    labels_source=""
+    if live_labels="$(fetch_live_labels)"; then
+        effective_labels="$live_labels"
+        labels_source="实时读取"
+    else
+        effective_labels="${PR_LABELS:-}"
+        labels_source="事件载荷兜底"
+    fi
+    if [[ -n "$effective_labels" ]]; then
+        IFS=',' read -r -a pr_label_list <<<"$effective_labels"
+        for pr_label in "${pr_label_list[@]}"; do
+            if [[ "$pr_label" == "$SKIP_COMPILE_LABEL" ]]; then
+                EXEMPT_REASON="PR 带标签 ${SKIP_COMPILE_LABEL}（标签来源：${labels_source}），由维护者显式放行编译证据"
+            fi
+        done
+    fi
 fi
 
 #######################################
