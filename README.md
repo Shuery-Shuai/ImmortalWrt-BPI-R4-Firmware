@@ -322,10 +322,10 @@ sha256sum keys/public-key.pem | awk '{print $1}' # → Variable APK_PUBLIC_KEY_S
 
 #### 两个 feeds 文件的分工
 
-| 文件                                       | 谁负责                      | 内容                                            | 体检脚本是否处理           |
-| :----------------------------------------- | :-------------------------- | :---------------------------------------------- | :------------------------- |
-| `/etc/apk/repositories.d/distfeeds.list`   | 发行版构建时生成            | 官方/官方镜像源，设备上指向 `mirrors.vsean.net` | **是**：注释取不到索引的行 |
-| `/etc/apk/repositories.d/customfeeds.list` | 用户（本仓库 Pages 自建源） | `immortalwrt.shuery.lssa.fun` 等自建源          | **否**：从不读写           |
+| 文件                                       | 谁负责                      | 内容                                              | 体检脚本是否处理                 |
+| :----------------------------------------- | :-------------------------- | :------------------------------------------------ | :------------------------------- |
+| `/etc/apk/repositories.d/distfeeds.list`   | 发行版构建时生成            | 官方/官方镜像源，上游默认写入 `mirrors.vsean.net` | **是**：换源、注释取不到索引的行 |
+| `/etc/apk/repositories.d/customfeeds.list` | 用户（本仓库 Pages 自建源） | `immortalwrt.shuery.lssa.fun` 等自建源            | **否**：从不读写                 |
 
 `replace-apk-source.sh` 的边界是 distfeeds：自定义源的地址对不对、要不要换，只有用户知道，
 脚本没有判断依据，也不该替用户做这个决定。
@@ -336,11 +336,11 @@ sha256sum keys/public-key.pem | awk '{print $1}' # → Variable APK_PUBLIC_KEY_S
 
 它按固定顺序做三件事：
 
-| 步骤    | 做什么                                                           | 为什么在此时                   |
-| :------ | :--------------------------------------------------------------- | :----------------------------- |
-| 1. 测速 | 删索引缓存 → 计时 `apk update` → 缓存增量算速度                  | 必须在换源前，否则没有比较基准 |
-| 2. 换源 | 候选用 `--cache-dir` 隔离测速，快 `SWITCH_GAIN_RATIO` 倍以上才换 | 必须在注释前，见下             |
-| 3. 注释 | 用 `apk update` 真实失败输出判定，加 `# 404:` 前缀               | 换完后 URL 已是最终地址        |
+| 步骤    | 做什么                                                                                       | 为什么在此时                   |
+| :------ | :------------------------------------------------------------------------------------------- | :----------------------------- |
+| 1. 测速 | 删索引缓存 → 计时 `apk update` → 缓存增量算速度                                              | 必须在换源前，否则没有比较基准 |
+| 2. 换源 | 候选用 `--cache-dir` 隔离测速，快 `SWITCH_GAIN_RATIO` 倍以上才换（当前源整套挂掉时无条件换） | 必须在注释前，见下             |
+| 3. 注释 | 用 `apk update` 真实失败输出判定，加 `# 404:` 前缀                                           | 换完后 URL 已是最终地址        |
 
 **顺序不能颠倒**：若先注释再换源，被注释行里的旧 URL 会被 `sed` 一并替换，
 `# 404: https://旧源/...` 变成 `# 404: https://新源/...`——那行失效记录就指向了一个
@@ -349,8 +349,10 @@ sha256sum keys/public-key.pem | awk '{print $1}' # → Variable APK_PUBLIC_KEY_S
 换源门槛（默认 1.5 倍）是刻意的：两个镜像都能用时来回换，每次改动都触发索引重下，
 比一直用慢的那个更糟。`SKIP_MIRROR_SWITCH=1` 只测速不换源，`SKIP_SPEED_TEST=1` 跳过测速。
 
-换源门槛是刻意加的：两个镜像都能用时来回换，每次改动都触发一次索引重下，
-比一直用慢的那个更糟。`SKIP_MIRROR_SWITCH=1` 可只测速不换源。
+**门槛唯一不适用的情况，是当前源整套不可用。** 测速阶段 `apk update` 一个字节都没下到，
+说明这个前缀整体失效（域名事故、证书过期、路径改版），此时"快几倍"没有意义——分母是 0。
+只要同池里有镜像真的下载到了字节，就直接换过去，不看倍数。这类故障最要命的地方在于
+它不报错、不卡顿，用户看到的只是"装不上包"，而设备自己毫无反应。
 
 镜像池分两套，**绝不跨套替换**——OpenWrt 与 ImmortalWrt 的仓库内容不同，
 混用会装到错误的软件包（同名包在两边版本、依赖都可能不一样）：
@@ -358,19 +360,27 @@ sha256sum keys/public-key.pem | awk '{print $1}' # → Variable APK_PUBLIC_KEY_S
 ```bash
 OPENWRT_MIRRORS=(
     "https://downloads.openwrt.org/snapshots"          # 157 KB/s
-    "https://mirrors.ustc.edu.cn/openwrt/snapshots"    # 130 KB/s
+    "https://mirrors.ustc.edu.cn/openwrt/snapshots"    # 141 KB/s
 )
 
 IMMORTALWRT_MIRRORS=(
-    "https://downloads.immortalwrt.org/snapshots"      # 105 KB/s
-    "https://mirrors.vsean.net/openwrt/snapshots"      # 442 KB/s（mesa）
+    "https://downloads.immortalwrt.org/snapshots"      #  85 KB/s
+    "https://mirrors.vsean.net/openwrt/snapshots"      # 650 KB/s
+    "https://mirrors.pku.edu.cn/immortalwrt/snapshots" # 865 KB/s
     "https://immortalwrt.kyarucloud.moe/snapshots"     #  84 KB/s
 )
 ```
 
-**镜像池刻意精简**：每个镜像每次运行只实测一次，单次样本噪声很大——
+**池子描述的是"这套发行版有哪些镜像"，不是"今天谁最快"。** 上游默认镜像即使当前
+不好用也留在池里——证书、DNS、线路多半是暂时的，删掉之后脚本就再也回不去了。
+临时故障由换源逻辑兜住（当前源整套取不到索引时无条件换走），镜像恢复后照样能被
+挑回来。反过来说，**[`mirrors.vsean.net`](https://mirrors.vsean.net) 就在池里**，
+尽管它 2026-12 的状态并不好：它是上游 `99-default-settings` 写进 `distfeeds` 的那一个，
+新装设备默认就在用它——认不出它，连换源都无从谈起。
+
+**但"留在池里"不等于"随便加"**：每个镜像每次运行只实测一次，单次样本噪声很大——
 实测同一对镜像的比值在 1.48～1.56 之间波动。池子越大，"挑最快的"越接近掷骰子。
-因此只保留少量可靠镜像，而不是把知道的都堆进来。
+因此不加已经实测不可用的镜像，也不加同一个后端的两个入口（那样测出的差异只是线路抖动）。
 
 > [!NOTE]
 >
@@ -380,21 +390,38 @@ IMMORTALWRT_MIRRORS=(
 数组元素是**到 `/snapshots` 那一层为止**的完整前缀，不含 `targets/` 与 `packages/`：
 少写一层会拼出 404 的 URL，候选被误判成"不可用"。
 
-镜像归属用显式分组判定，不靠域名猜：`mirrors.vsean.net/openwrt` 的路径里带 `openwrt`，
-但它提供的是 ImmortalWrt 快照，按关键字归类会分错。
+镜像归属用显式分组判定，不靠域名猜：镜像路径里的关键字和它实际提供的内容经常对不上
+（`mirrors.vsean.net/openwrt` 路径里带 `openwrt`，提供的却是 ImmortalWrt 快照），
+按关键字归类会分错池，进而跨套替换、装到错误的包。
 
-设备实测（2026-11，三次平均，整套 7 个索引共 4.2 MB）：
+设备实测（2026-12，三次平均，整套 7 个索引共 4.2 MB）：
 
-| 源                               |     平均速度 | 所属池      |
-| :------------------------------- | -----------: | :---------- |
-| `mirrors.pku.edu.cn/immortalwrt` | **682 KB/s** | ImmortalWrt |
-| `mirrors.vsean.net/openwrt`      |     442 KB/s | ImmortalWrt |
-| `downloads.openwrt.org`          |     157 KB/s | OpenWrt     |
-| `mirrors.ustc.edu.cn/openwrt`    |     141 KB/s | OpenWrt     |
-| `downloads.immortalwrt.org`      |     105 KB/s | ImmortalWrt |
-| `immortalwrt.kyarucloud.moe`     |      84 KB/s | ImmortalWrt |
+| 源                               |     平均速度 | 所属池      | 在池内    |
+| :------------------------------- | -----------: | :---------- | :-------- |
+| `mirrors.pku.edu.cn/immortalwrt` | **865 KB/s** | ImmortalWrt | ✅        |
+| `mirror.nju.edu.cn/immortalwrt`  |     757 KB/s | ImmortalWrt | 备选      |
+| `mirrors.vsean.net/openwrt`      |     650 KB/s | ImmortalWrt | ✅        |
+| `downloads.openwrt.org`          |     157 KB/s | OpenWrt     | ✅        |
+| `mirrors.ustc.edu.cn/openwrt`    |     141 KB/s | OpenWrt     | ✅        |
+| `downloads.immortalwrt.org`      |      85 KB/s | ImmortalWrt | ✅        |
+| `immortalwrt.kyarucloud.moe`     |      84 KB/s | ImmortalWrt | ✅        |
+| `mirror.sjtu.edu.cn/immortalwrt` |      17 KB/s | ImmortalWrt | ❌ 不可用 |
 
-脚本会在同池内逐个实测，挑最快的那个；只有比当前快 `SWITCH_GAIN_RATIO`（默认 1.5）倍以上才真正替换。
+> [!NOTE]
+>
+> `mirrors.vsean.net` 的 650 KB/s 不是它自己的带宽：该域名把所有路径 302 到
+> `mirror.nju.edu.cn`，快的是南大的机器。它本身是个人镜像，上游
+> [issue #734](https://github.com/immortalwrt/immortalwrt/issues/734) 记录过它整站挂掉
+> （`NET::ERR_CERT_DATE_INVALID`），修好之后又复发过一次。这类故障是二值的：DNS 或证书
+> 一出问题，整套索引一起取不到，快慢无从比较——但它**仍在池里**，因为它是上游默认值，
+> 故障恢复后应当能继续被用上。当下由换源逻辑兜住。
+>
+> 直接写 `mirror.nju.edu.cn` 也是一种选择，但同等条件下优先 PKU：独立主机、实测更快、
+> 索引与上游逐字节一致（`packages.adb` 校验和相同）。两者现在不冲突：vsean 正常时它
+> 就是 NJU 的入口，测速会如实地把它和 PKU 放在一起比。
+
+脚本会在同池内逐个实测，挑最快的那个；只有比当前快 `SWITCH_GAIN_RATIO`（默认 1.5）倍以上才真正替换，
+当前源整套不可用时除外。
 
 #### 与恢复脚本的协作
 
