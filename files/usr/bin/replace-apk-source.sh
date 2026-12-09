@@ -11,6 +11,7 @@
 #   1. 测速：删缓存 → 计时 apk update → 用缓存增量算当前源的真实速率；
 #   2. 换源：在**同一套**镜像池里挑最快的，且需比当前快 SWITCH_GAIN_RATIO 倍以上（默认 1.5）；
 #      OpenWrt 与 ImmortalWrt 的仓库内容不同，绝不跨套替换；
+#      例外：当前源**整套索引都取不到**时，无视收益门槛直接换走（见下）；
 #   3. 注释：换完之后再判定哪些源取不到索引，注释作用在**最终地址**上。
 #
 # 顺序不能颠倒：
@@ -21,6 +22,12 @@
 #
 # 换源门槛（默认 1.5 倍）是刻意的：两个镜像都能用时来回换，
 # 每次改动都触发索引重下，比一直用慢的那个更糟。
+#
+# 门槛唯一不适用的情况，是当前源**整套不可用**：索引一个字节都下不来，
+# 说明这个前缀整体失效（域名事故、证书过期、路径改版），此时比快慢没有意义
+# ——分母是 0，任何能下到字节的候选都是无穷大倍。只要同套里有镜像真的下载到
+# 了字节，就换过去。上游把 mirrors.vsean.net 写进默认 distfeeds 就是这么坏掉的：
+# 那是个个人镜像，整站事故过两次，而设备对此毫无反应，只能靠用户自己发现装不上包。
 #
 # 每个镜像每次运行只实测一次，单次样本噪声很大（实测同一对镜像的比值在
 # 1.48~1.56 之间波动）。因此镜像池刻意保持精简：池子越大，"挑最快的"
@@ -42,7 +49,7 @@
 #   DRY_RUN        1=只记录将要修改的内容，不写回文件（默认 0）
 #   SKIP_SPEED_TEST 1=跳过测速（默认 0；测速会清空索引缓存并重新下载）
 #   MIN_SPEED      速率阈值（字节/秒，默认 50000）；低于它只记 WARN
-#   SWITCH_GAIN_RATIO 候选需比当前快多少倍才换（默认 1.5）
+#   SWITCH_GAIN_RATIO 候选需比当前快多少倍才换（默认 1.5；当前源整个不可用时不适用）
 #   SKIP_MIRROR_SWITCH 1=只测速不换源（默认 0）
 #   FEEDS_FILES    覆盖待处理的 feeds 文件（默认 distfeeds，便于测试）
 
@@ -89,6 +96,10 @@ DEAD_CACHE="/tmp/.apk-source-dead-urls"
 COMMENT_404="${COMMENT_404:-1}"
 DRY_RUN="${DRY_RUN:-0}"
 
+# 第一步测速是否真的跑过（由 measure_mirror_speed 的第四列带出，第二步消费）。
+# 内部变量，不是可调参数；先给默认值，SKIP_SPEED_TEST 时 set -u 才不会炸。
+SPEED_MEASURED="${SPEED_MEASURED:-0}"
+
 # 自动检测包管理器并设置配置文件列表
 # 显式传入 FEEDS_FILES 时不再要求系统装有 apk/opkg：这台机器只负责改写这些文件，
 # 生产路径（不传该变量）的行为与之前完全一致。
@@ -128,21 +139,38 @@ fi
 #   候选被误判成"不可用"——本脚本最初就是这么误报的。
 #
 # ⚠ 不要凭印象往里加：所有条目都必须在设备上实测过能拉取整套索引。
-#   行尾注释是 2026-11 的三次平均实测（整套 7 个索引共 4.2MB）。
+#   行尾注释是 2026-12 的三次平均实测（整套 7 个索引共 4.2MB）。
 #   注释只为说明速度量级，不参与运行；数组里只有 URL。
-# 每个镜像每次运行只实测一次，单次样本噪声很大（实测同一对镜像的比值
-# 在 1.48~1.56 之间波动）。镜像多了会让"比谁快"变成掷骰子，因此只保留
-# 少量、地理上分散的可靠镜像，而不是把知道的都堆进来。
+
+# 池子描述的是"这套发行版有哪些镜像"，不是"今天谁最快"。
+# 上游默认镜像即使当前不好用也留在池里——它多半是暂时的（证书、DNS、线路），
+# 删掉之后脚本就再也回不去了，而临时故障本来就该由换源逻辑兜住：
+# 当前源整套取不到索引时无条件换走，恢复之后再按速度门槛用回来。
+
+# 但"留在池里"不等于"随便加"：每个镜像每次运行只实测一次，单次样本噪声很大
+#（实测同一对镜像的比值在 1.48~1.56 之间波动），条目越多"比谁快"越接近掷骰子。
+# 因此不加已经实测不可用的镜像（17 KB/s 的 SJTU 就在门外），也不加同一个后端
+# 的两个入口——那样测出来的差异只是线路抖动，不是真的多了一个可用镜像。
 OPENWRT_MIRRORS=(
     "https://downloads.openwrt.org/snapshots"          # 157 KB/s
-    "https://mirrors.ustc.edu.cn/openwrt/snapshots"    # 130 KB/s
+    "https://mirrors.ustc.edu.cn/openwrt/snapshots"    # 141 KB/s
 )
 
 IMMORTALWRT_MIRRORS=(
-    "https://downloads.immortalwrt.org/snapshots"      # 105 KB/s
-    "https://mirrors.vsean.net/openwrt/snapshots"      # 442 KB/s（mesa）
+    "https://downloads.immortalwrt.org/snapshots"      #  85 KB/s
+    "https://mirrors.vsean.net/openwrt/snapshots"      # 650 KB/s
+    "https://mirrors.pku.edu.cn/immortalwrt/snapshots" # 865 KB/s
     "https://immortalwrt.kyarucloud.moe/snapshots"     #  84 KB/s
 )
+
+# vsean（mirrors.vsean.net）：上游的默认镜像，2026-12 时状态不好，但留在池里。
+#   它是 99-default-settings 写进 distfeeds 的那一个，所以新装的设备默认就在用它，
+#   认不出它连换源都无从谈起。已知问题：issue #734 记录过域名证书过期、修好后又
+#   复发过一次；它把所有路径 302 到 mirror.nju.edu.cn，行尾的 650 KB/s 是借来的
+#   带宽，快的是南大的机器而不是它自己。
+#   这些都不构成删掉它的理由：出问题的是"这一刻能不能连上"，而这类故障是可恢复的，
+#   删掉等于永久放弃上游默认值。当下由换源逻辑兜住——当前源整套取不到索引时无视
+#   速度门槛换走（见 maybe_switch_mirror），它恢复后照样能被挑回来。
 
 # 从 distfeeds 反推当前正在使用的镜像前缀（必须是镜像池里的某一个）
 # 输出：匹配到的前缀；没有匹配输出空串
@@ -164,8 +192,9 @@ current_mirror_prefix() {
 
 # 判定某个前缀属于哪一套：输出 "openwrt" / "immortalwrt" / 空（认不出）
 #
-# 为什么用显式分组而不是猜域名：vsean 的路径里带 openwrt，但它提供的是
-# ImmortalWrt 的快照（仓库内容由 ImmortalWrt 构建产出），按关键字归类会分错。
+# 为什么用显式分组而不是猜域名：镜像路径里的关键字与它实际提供的内容经常对不上
+# （历史上池里的 vsean 路径带 /openwrt，提供的却是 ImmortalWrt 快照），
+# 按域名关键字归类会把源分到错误的池里，进而跨套替换、装到错误的包。
 mirror_set_of() {
     local want="$1" entry
     for entry in "${OPENWRT_MIRRORS[@]}"; do
@@ -198,6 +227,10 @@ mirrors_of_set() {
 #
 # 参数：$1 源前缀（如 https://downloads.immortalwrt.org/snapshots）
 # 输出：stdout "<字节每秒> <耗时秒> <下载字节数>"；失败时 "0 0 0"
+#
+# 注意分母：速率按**实际下载到的总字节 / 总耗时**算，而不是"每秒增量"。
+# 个别子源在所有镜像上都 404（video 索引就是这么没的），它只会拖低每个候选的
+# 绝对值，不改变候选之间的排序；因此不必为它做特殊处理，也不能拿它当"候选不可用"。
 measure_prefix_speed() {
     local base="$1"
     local arch tgt cache t1 t2 kb list
@@ -237,7 +270,6 @@ measure_prefix_speed() {
     }'
 }
 
-# 取当前设备架构，用于拼候选源的索引路径
 # 取当前设备架构，用于拼候选源的索引路径
 #
 # 注意：apk --print-arch 给的是 CPU 架构（aarch64），而 distfeeds 的路径用的是
@@ -309,7 +341,9 @@ current_target_path() {
 # 每个镜像只测一次：单次样本噪声很大（实测同一对镜像的比值在 1.48~1.56 波动），
 # 因此镜像池刻意精简，池子越大"挑最快的"越接近掷骰子。
 # 参数：$1 池名（openwrt / immortalwrt）  $2 要排除的当前源前缀
-# 输出：stdout 最快镜像前缀；没有可用候选时输出空
+# 输出：stdout "<最快镜像前缀> <它的实测速率>"；没有可用候选时输出空
+#       速率一起带出来，是为了不让调用方再测一遍：函数体跑在 $(...) 子 shell 里，
+#       从这里写任何全局变量都传不出去，只能走 stdout。
 pick_fastest_mirror() {
     local pool="$1"
     local exclude="$2"
@@ -323,6 +357,8 @@ pick_fastest_mirror() {
         speed=$(measure_prefix_speed "$entry" | awk '{print $1}')
         [ -n "$speed" ] || speed=0
 
+        # 判据是"一个字节都没下到"，不是"没下满期望字节"：个别子源在所有镜像上
+        # 都 404（video 索引），那会让每个候选都缺一块，却与镜像是否可用无关。
         if [ "$speed" -le 0 ]; then
             log WARN "Candidate $entry unusable, skipping"
             continue
@@ -336,18 +372,26 @@ pick_fastest_mirror() {
 $(mirrors_of_set "$pool")
 EOF
 
-    printf '%s' "$best_prefix"
+    # 没有候选时必须 return 0：函数体是调用方 $(...) 的最后一条命令，
+    # 这里漏一个非零退出码，set -e 会把整个脚本直接掐断——
+    # 表现就是"换源静默失败"，日志停在最后一行候选上，用户完全无从察觉。
+    if [ -n "$best_prefix" ]; then
+        printf '%s %s' "$best_prefix" "$best_speed"
+    fi
+    return 0
 }
 
 # 在同一套镜像池里找更快的替代，并执行替换
 #
-# 决策规则（四条都满足才换）：
+# 决策规则：
 #   1. distfeeds 里确实在用 $1 这个前缀；
 #   2. 能判定它属于 OPENWRT_MIRRORS 还是 IMMORTALWRT_MIRRORS（认不出就不换，不猜）；
 #   3. 同套里另有实测可用的镜像；
-#   4. 最快的那个比当前快至少 SWITCH_GAIN_RATIO 倍（默认 1.5）。
-#      只看"候选能用"不够——两个镜像都可用时来回换毫无意义，
-#      必须有明确的收益门槛，否则每次开机都在镜像之间摇摆。
+#   4. 满足其一即换：
+#      · 当前源**整套索引取不到**（下载到 0 字节）——换走，不求收益，因为这时
+#        "快几倍"没有意义；
+#      · 或者最快的那个比当前快至少 SWITCH_GAIN_RATIO 倍（默认 1.5）——
+#        两个镜像都可用时来回换毫无意义，必须有明确的收益门槛。
 #
 # 参数：$1 当前镜像前缀（必须来自镜像池）
 # 返回：0 = 已换源；1 = 不换（原因写入日志）
@@ -356,6 +400,7 @@ maybe_switch_mirror() {
     local cur_speed
 
     # 1. 当前配置里是否真的在用它
+    # shellcheck disable=SC2086  # 故意不引号：FEEDS_FILES 是空格分隔的多个文件
     if ! grep -qF -- "$cur" $FEEDS_FILES 2>/dev/null; then
         log INFO "Mirror $cur not in use, nothing to switch"
         return 1
@@ -374,33 +419,52 @@ maybe_switch_mirror() {
     fi
     log INFO "Current mirror belongs to pool: $pool"
 
-    cur_speed="${MEASURED_SPEED:-0}"
+    # 当前源的速度。0 有两种可能，含义天差地别，必须分开处理：
+    #   · 测速压根没跑（SKIP_SPEED_TEST）→ 没有比较基准，不能凭感觉换；
+    #   · 跑过了但下载到 0 字节 → 这个源**整套索引都取不到**，正是最该换的情况。
+    # 早先这两种情况被合并成"速度未知，拒绝换源"，于是源整个挂掉时脚本反而
+    # 什么都不做——最该动作的时刻恰好处在盲区里。
+    local cur_speed="${MEASURED_SPEED:-0}" cur_dead=0
     if [ "${cur_speed:-0}" -le 0 ]; then
-        log WARN "Current mirror speed unknown, refusing to switch blindly"
-        return 1
+        if [ "${SPEED_MEASURED:-0}" = "1" ]; then
+            cur_dead=1
+            log WARN "Current mirror $cur downloaded nothing: every index fetch failed"
+        else
+            log WARN "Current mirror speed unknown (speed test did not run), refusing to switch blindly"
+            return 1
+        fi
     fi
 
     # 3. 逐个实测同套里的其它镜像，挑最快的那个
-    local best_prefix="" best_speed=0
-    best_prefix=$(pick_fastest_mirror "$pool" "$cur")
+    local picked best_prefix="" best_speed=0
+    picked=$(pick_fastest_mirror "$pool" "$cur")
+    best_prefix=$(printf '%s' "$picked" | awk '{print $1}')
+    best_speed=$(printf '%s' "$picked" | awk '{print $2}')
+    [ -n "$best_speed" ] || best_speed=0
     if [ -z "$best_prefix" ]; then
-        log INFO "No usable candidate in pool $pool, keeping current"
+        # 同套里没有能下到字节的镜像：换也是白换。此时第三步会把失效的源
+        # 逐行注释掉，用户至少还能手工恢复，比换到一个同样不通的域名叫好。
+        log WARN "No usable candidate in pool $pool, keeping current (all mirrors in this pool failed)"
         return 1
     fi
-    best_speed=$(measure_prefix_speed "$best_prefix" | awk '{print $1}')
-    [ -n "$best_speed" ] || best_speed=0
 
-    # 4. 收益门槛：不明显更快就不动
-    gain=$(awk -v a="$best_speed" -v c="$cur_speed" 'BEGIN { printf "%.2f", a / c }')
-    need="${SWITCH_GAIN_RATIO:-1.5}"
+    # 4. 是否值得换：当前源整个不可用时无条件换，否则看收益门槛
+    local need="${SWITCH_GAIN_RATIO:-1.5}" ratio=""
 
-    if ! awk -v g="$gain" -v n="$need" 'BEGIN { exit (g >= n) ? 0 : 1 }'; then
-        log INFO "Best candidate $best_prefix is not faster enough (ratio $gain < $need), keeping current"
-        return 1
+    if [ "$cur_dead" = "1" ]; then
+        # 分母是 0：任何能下到字节的候选都是无穷大倍，比快慢没有意义
+        ratio="dead"
+        log WARN "Current mirror $cur is wholly unusable; switching to $best_prefix regardless of speed"
+    else
+        ratio=$(awk -v a="$best_speed" -v c="$cur_speed" 'BEGIN { printf "%.2f", a / c }')
+        if ! awk -v g="$ratio" -v n="$need" 'BEGIN { exit (g >= n) ? 0 : 1 }'; then
+            log INFO "Best candidate $best_prefix is not faster enough (ratio $ratio < $need), keeping current"
+            return 1
+        fi
     fi
 
     if [ "$DRY_RUN" = "1" ]; then
-        log INFO "[dry-run] would switch $cur -> $best_prefix (ratio $gain)"
+        log INFO "[dry-run] would switch $cur -> $best_prefix (gain: $ratio)"
         return 0
     fi
 
@@ -408,7 +472,7 @@ maybe_switch_mirror() {
     local feed
     for feed in $FEEDS_FILES; do
         [ -f "$feed" ] || continue
-        log INFO "Switching mirror in $feed: $cur -> $best_prefix (ratio $gain)"
+        log INFO "Switching mirror in $feed: $cur -> $best_prefix (gain: $ratio)"
         sed -i "s#$cur#$best_prefix#g" "$feed" || {
             log ERROR "Failed to switch mirror in $feed"
             return 1
@@ -428,16 +492,25 @@ maybe_switch_mirror() {
 #   · 不依赖 curl/wget/任何外部工具，只要 apk 在。
 #
 # 参数：无（读当前的 distfeeds 配置）
-# 输出：stdout 三个数："<字节每秒> <耗时秒> <下载字节数>"；无法测量时输出 "0 0 0"
+# 输出：stdout 四个数："<字节每秒> <耗时秒> <下载字节数> <是否真的测得>"；
+#       没测（没有 apk、读不到 /proc/uptime）时输出 "0 0 0 0"。
+#       第四个数是区分两种 0 的关键：真的下载了但一个字节都没拿到（源已失效），
+#       与压根没测（测速被跳过或环境不支持）是完全不同的结论。
 # 副作用：清空 /var/cache/apk（这是有意的：命中缓存就测不到真实下载）
 measure_mirror_speed() {
     local cache_dir="/var/cache/apk"
     local t1 t2 kb
 
+    # 没有 apk 就没有权威测量手段，只能报告"没测"
+    command -v apk >/dev/null 2>&1 || {
+        printf '0 0 0 0'
+        return 0
+    }
+
     # busybox 的 date 没有 %N（纳秒），只能用 /proc/uptime：
     # 第一列是开机秒数，带两位小数，精度 10ms，足够测秒级的下载。
     [ -r /proc/uptime ] || {
-        printf '0 0 0'
+        printf '0 0 0 0'
         return 0
     }
 
@@ -452,12 +525,15 @@ measure_mirror_speed() {
     kb=$(du -sk "$cache_dir" 2>/dev/null | cut -f1)
     [ -n "$kb" ] || kb=0
 
+    # 第四列恒为 1：走到这里就说明 apk update 真的跑过，
+    # 此时 bytes=0 是"源取不到索引"这个结论本身，而不是测量失败。
     awk -v a="$t1" -v b="$t2" -v k="$kb" 'BEGIN {
         d = b - a
         bytes = k * 1024
-        # 耗时或字节数异常时不给结论，避免拿一个荒唐的数字去判定
-        if (d <= 0 || bytes <= 0) { print "0 0 0"; exit }
-        printf "%.0f %.2f %d", bytes / d, d, bytes
+        # 耗时异常（时钟不可信）时不给结论，避免拿一个荒唐的数字去判定
+        if (d <= 0) { print "0 0 0 0"; exit }
+        if (bytes <= 0) { print "0 0 0 1"; exit }
+        printf "%.0f %.2f %d 1", bytes / d, d, bytes
     }'
 }
 
@@ -796,12 +872,20 @@ else
     speed_bytes=0
     speed_secs=0
     speed_total=0
+    speed_measured=0
 
     speed_result=$(measure_mirror_speed)
+    # shellcheck disable=SC2086  # 故意不引号：借 set -- 把四个字段拆成 $1..$4
     set -- $speed_result
     speed_bytes=${1:-0}
     speed_secs=${2:-0}
     speed_total=${3:-0}
+    speed_measured=${4:-0}
+
+    # 把"测过"这件事本身传给第二步：下载到 0 字节是一个结论（源失效），
+    # 而不是"没测出来"。缺了这一位，两种 0 在下面无法区分。
+    SPEED_MEASURED="$speed_measured"
+    export SPEED_MEASURED
 
     if [ "${speed_total:-0}" -gt 0 ] && [ "${speed_secs:-0}" != "0" ]; then
         # 人类可读的 KB/s，以及按当前索引总量估算的"完整下载需要多久"
@@ -816,22 +900,27 @@ else
         # 供 maybe_switch_mirror 复用：已测得当前速度，不必再测一遍当前源
         MEASURED_SPEED="$speed_bytes"
         export MEASURED_SPEED
+    elif [ "${speed_measured:-0}" = "1" ]; then
+        # 关键区分：apk update 真的跑过了，却一个字节都没下下来。
+        # 这不是"测不出来"，这是"当前源整套索引都取不到"——第二步会据此强制换源。
+        log WARN "Current source downloaded 0 bytes; every index fetch failed (source is unusable)"
     else
-        log WARN "Speed test inconclusive (no bytes downloaded or no measurable time); all indexes may already be cached"
+        log WARN "Speed test did not run (no apk or no clock); source health unknown"
     fi
 fi
 
-# ── 第二步：当前源明显偏慢时，换到候选镜像 ──
+# ── 第二步：当前源偏慢或整体不可用时，换到候选镜像 ──
 #
-# 只在候选"实测可用且明显更快"时才换（阈值由 SWITCH_GAIN_RATIO 控制，默认 1.5 倍）。
-# 不设这个门槛的话，两个都能用的镜像会让设备每次开机在它们之间来回改，
-# 每次改动都触发一次索引重下——比一直用慢的那个更糟。
+# 换源有两种理由：
+#   · 当前源整套索引都取不到（下载到 0 字节）——无条件换，收益门槛在这里没有意义；
+#   · 候选实测可用且明显更快（阈值 SWITCH_GAIN_RATIO，默认 1.5 倍）——
+#     不设这个门槛的话，两个都能用的镜像会让设备每次开机在它们之间来回改，
+#     每次改动都触发一次索引重下，比一直用慢的那个更糟。
 MIRROR_SWITCHED=0
 if [ -n "${SKIP_MIRROR_SWITCH:-}" ]; then
     log INFO "Mirror switch disabled (SKIP_MIRROR_SWITCH is set)"
 else
-    # 当前配置用的是哪个前缀？从 distfeeds 的第一条 URL 反推。
-    # 逐个拿已知镜像池的前缀去匹配，匹配上的那个就是"当前源"。
+    # 当前配置用的是哪个前缀？拿已知前缀逐个去 distfeeds 里匹配，匹配上即当前源。
     cur_prefix=$(current_mirror_prefix)
 
     if [ -z "$cur_prefix" ]; then
